@@ -17,6 +17,7 @@
 
 #include "gpunetio_backend.h"
 #include "serdes/serdes.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <stdexcept>
 #include <sys/time.h>
@@ -211,12 +212,13 @@ connect_verbs_qp(nixlDocaEngine *eng,
                  doca_verbs_qp *qp,
                  uint32_t rqpn,
                  const doca_verbs_gid &remote_gid,
-                 uint32_t remote_lid) {
+                 uint32_t remote_lid,
+                 const docaRdAtomicLimits *remote_limits) {
     doca_error_t status = DOCA_SUCCESS, tmp_status = DOCA_SUCCESS;
     doca_verbs_qp_attr *verbs_qp_attr = NULL;
 
     uint8_t max_dest_rd_atomic, max_rd_atomic;
-    struct doca_verbs_device_attr *verbs_device_attr;
+    const docaRdAtomicLimits &local_limits = eng->localRdAtomicLimits_;
 
     status = doca_verbs_ah_attr_set_gid(eng->verbs_ah_attr, remote_gid);
     if (status != DOCA_SUCCESS) {
@@ -311,19 +313,27 @@ connect_verbs_qp(nixlDocaEngine *eng,
         goto destroy_verbs_qp_attr;
     }
 
-    status = doca_verbs_query_device(eng->verbs_context, &verbs_device_attr);
-    if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to query device attributes: " << doca_error_get_descr(status);
+    if (local_limits.max_rd_atomic == 0 || local_limits.max_dest_rd_atomic == 0) {
+        NIXL_ERROR << "Local device reported zero RD atomic limits";
+        status = DOCA_ERROR_INVALID_VALUE;
         goto destroy_verbs_qp_attr;
     }
 
-    max_dest_rd_atomic = doca_verbs_device_attr_get_max_qp_init_rd_atom(verbs_device_attr);
-    max_rd_atomic = doca_verbs_device_attr_get_max_qp_rd_atom(verbs_device_attr);
-
-    status = doca_verbs_device_attr_free(verbs_device_attr);
-    if (status != DOCA_SUCCESS) {
-        NIXL_ERROR << "Failed to free device attributes: " << doca_error_get_descr(status);
-        goto destroy_verbs_qp_attr;
+    if (remote_limits != nullptr) {
+        if (remote_limits->max_rd_atomic == 0 || remote_limits->max_dest_rd_atomic == 0) {
+            NIXL_ERROR << "Remote peer reported zero RD atomic limits";
+            status = DOCA_ERROR_INVALID_VALUE;
+            goto destroy_verbs_qp_attr;
+        }
+        // Initiator (max_rd_atomic) is bounded by local initiator & peer responder;
+        // responder (max_dest_rd_atomic) is bounded by local responder & peer initiator.
+        max_rd_atomic = std::min(local_limits.max_rd_atomic, remote_limits->max_dest_rd_atomic);
+        max_dest_rd_atomic =
+            std::min(local_limits.max_dest_rd_atomic, remote_limits->max_rd_atomic);
+    } else {
+        // Legacy unversioned 1-QP peer did not exchange limits; use local caps.
+        max_rd_atomic = local_limits.max_rd_atomic;
+        max_dest_rd_atomic = local_limits.max_dest_rd_atomic;
     }
 
     /*

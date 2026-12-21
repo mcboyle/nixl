@@ -51,6 +51,7 @@ public:
     nixl_status_t
     nixlDocaInitNotif(const std::string &remote_agent, doca_dev *dev, doca_gpu *gpu);
 
+    docaRdAtomicLimits localRdAtomicLimits_{};
     volatile uint32_t *pthrStop;
     nixlDocaEngine(const nixlBackendInitParams *init_params);
     ~nixlDocaEngine();

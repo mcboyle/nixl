@@ -226,7 +226,39 @@ rollbackOobDevice(doca_dev *device,
 }
 
 constexpr uint32_t data_qp_protocol_magic = 0x4e585150;
-constexpr uint32_t data_qp_protocol_version = 2;
+// Protocol v3 appends docaRdAtomicLimits (2 bytes) after LID on header-framed
+// exchanges (qpn_count > 1). Legacy unversioned 1-QP peers (qpn_count == 1)
+// carry no header, so exchanging 2 extra bytes there would cause mixed peers to
+// read the first 2 bytes of rack as limits and stall on misaligned lack/rack
+// until DOCA_OOB_SOCKET_TIMEOUT_SEC.
+constexpr uint32_t data_qp_protocol_version = 3;
+
+docaRdAtomicLimits
+queryLocalRdAtomicLimits(doca_verbs_context *verbs_context) {
+    struct doca_verbs_device_attr *dev_attr = nullptr;
+    doca_error_t status = doca_verbs_query_device(verbs_context, &dev_attr);
+    if (status != DOCA_SUCCESS) {
+        throw std::runtime_error(std::string("Failed to query device RD atomic limits: ") +
+                                 doca_error_get_descr(status));
+    }
+
+    // Match libibverbs/IBTA semantics: max_qp_init_rd_atom is the initiator
+    // cap (max_rd_atomic on RTR->RTS); max_qp_rd_atom is the responder cap
+    // (max_dest_rd_atomic on INIT->RTR).
+    docaRdAtomicLimits limits{};
+    limits.max_rd_atomic = doca_verbs_device_attr_get_max_qp_init_rd_atom(dev_attr);
+    limits.max_dest_rd_atomic = doca_verbs_device_attr_get_max_qp_rd_atom(dev_attr);
+
+    status = doca_verbs_device_attr_free(dev_attr);
+    if (status != DOCA_SUCCESS) {
+        throw std::runtime_error(std::string("Failed to free device attributes: ") +
+                                 doca_error_get_descr(status));
+    }
+    if (limits.max_rd_atomic == 0 || limits.max_dest_rd_atomic == 0) {
+        throw std::runtime_error("Device reported zero RD atomic limits");
+    }
+    return limits;
+}
 
 uint32_t
 parseDataQpCount(const std::string &value) {
@@ -575,6 +607,21 @@ nixlDocaEngine::nixlDocaEngine(const nixlBackendInitParams *init_params)
             rollbackOobDevice(ddev, verbs_pd, verbs_context);
             throw;
         }
+    }
+
+    try {
+        localRdAtomicLimits_ = queryLocalRdAtomicLimits(verbs_context);
+    }
+    catch (...) {
+        nativeState_.reset();
+        if (gdevs[0].second && doca_gpu_destroy(gdevs[0].second) != DOCA_SUCCESS) {
+            throw;
+        }
+        if (verbs_ah_attr && doca_verbs_ah_attr_destroy(verbs_ah_attr) != DOCA_SUCCESS) {
+            throw;
+        }
+        rollbackOobDevice(ddev, verbs_pd, verbs_context);
+        throw;
     }
 
     // DOCA_GPU_MEM_TYPE_GPU_CPU == GDRCopy
@@ -1363,6 +1410,10 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     std::vector<uint32_t> remote_write_qpns;
     std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
+    const bool exchange_rd_limits = dataQpnCount(dataQpCount_, nativeQpCount_) > 1;
+    docaRdAtomicLimits remote_rd_limits{};
+    std::optional<docaRdAtomicLimits> negotiated_remote_limits;
+    const docaRdAtomicLimits *remote_limits_ptr = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(qpLock);
@@ -1396,6 +1447,15 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
 
     if (!sendAll(oob_sock_client, &lid, sizeof(uint32_t))) {
         NIXL_ERROR << "Failed to send LID address";
+        result = DOCA_ERROR_CONNECTION_ABORTED;
+        return NIXL_ERR_BACKEND;
+    }
+
+    // Only exchange limits on versioned v3 framing (qpn_count > 1); unversioned
+    // 1-QP peers expect rack/lack immediately after LID.
+    if (exchange_rd_limits &&
+        !sendAll(oob_sock_client, &localRdAtomicLimits_, sizeof(localRdAtomicLimits_))) {
+        NIXL_ERROR << "Failed to send local RD atomic limits";
         result = DOCA_ERROR_CONNECTION_ABORTED;
         return NIXL_ERR_BACKEND;
     }
@@ -1434,6 +1494,19 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
         return NIXL_ERR_BACKEND;
     }
 
+    if (exchange_rd_limits) {
+        if (!recvAll(oob_sock_client, &remote_rd_limits, sizeof(remote_rd_limits))) {
+            NIXL_ERROR << "Failed to receive remote RD atomic limits";
+            result = DOCA_ERROR_CONNECTION_ABORTED;
+            return NIXL_ERR_BACKEND;
+        }
+        if (remote_rd_limits.max_rd_atomic == 0 || remote_rd_limits.max_dest_rd_atomic == 0) {
+            NIXL_ERROR << "Remote peer advertised zero RD atomic limits";
+            return NIXL_ERR_BACKEND;
+        }
+        negotiated_remote_limits = remote_rd_limits;
+    }
+
     // Avoid duplicating RDMA connection to the same QP by client/server threads
     NIXL_DEBUG << "connectClientRdmaQp: before lock";
     // std::lock_guard<std::mutex> lock(connectLock);
@@ -1442,6 +1515,7 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
             rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
             rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->remote_rd_limits != negotiated_remote_limits ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1453,17 +1527,24 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
+        rdma_qp->remote_rd_limits = negotiated_remote_limits;
     }
     if (connMap.find(remote_agent) != connMap.end()) {
         NIXL_INFO << "QP for " << remote_agent << " already connected" << std::endl;
         goto sync;
     }
 
+    remote_limits_ptr = negotiated_remote_limits.has_value() ? &*negotiated_remote_limits : nullptr;
+
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- data";
     if (!rdma_qp->dataProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_data->get_qp(), remote_qpn_data, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_data->get_qp(),
+                                  remote_qpn_data,
+                                  remote_gid,
+                                  remote_lid,
+                                  remote_limits_ptr);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp data failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1477,7 +1558,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      remote_limits_ptr);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1492,7 +1574,8 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_native[index]->get_qp(),
                                       remote_native_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      remote_limits_ptr);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect device GET QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1504,8 +1587,12 @@ nixlDocaEngine::connectClientRdmaQp(int oob_sock_client, const std::string &remo
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- notif";
     if (!rdma_qp->notifProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_notif->get_qp(), remote_qpn_notif, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_notif->get_qp(),
+                                  remote_qpn_notif,
+                                  remote_gid,
+                                  remote_lid,
+                                  remote_limits_ptr);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp notif failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1601,6 +1688,10 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     std::vector<uint32_t> remote_write_qpns;
     std::vector<uint32_t> remote_native_qpns;
     doca_verbs_gid remote_gid{};
+    const bool exchange_rd_limits = dataQpnCount(dataQpCount_, nativeQpCount_) > 1;
+    docaRdAtomicLimits remote_rd_limits{};
+    std::optional<docaRdAtomicLimits> negotiated_remote_limits;
+    const docaRdAtomicLimits *remote_limits_ptr = nullptr;
 
     {
         std::lock_guard<std::mutex> lock(qpLock);
@@ -1652,6 +1743,21 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
         return NIXL_ERR_BACKEND;
     }
 
+    // Only exchange limits on versioned v3 framing (qpn_count > 1); unversioned
+    // 1-QP peers expect rack/lack immediately after LID.
+    if (exchange_rd_limits) {
+        if (!recvAll(oob_sock_client, &remote_rd_limits, sizeof(remote_rd_limits))) {
+            NIXL_ERROR << "Failed to receive remote RD atomic limits";
+            result = DOCA_ERROR_CONNECTION_ABORTED;
+            return NIXL_ERR_BACKEND;
+        }
+        if (remote_rd_limits.max_rd_atomic == 0 || remote_rd_limits.max_dest_rd_atomic == 0) {
+            NIXL_ERROR << "Remote peer advertised zero RD atomic limits";
+            return NIXL_ERR_BACKEND;
+        }
+        negotiated_remote_limits = remote_rd_limits;
+    }
+
     // Data QP
     NIXL_DEBUG << "Server Send remote notif qp connection details";
     if (!sendDataQps(oob_sock_client, *rdma_qp, dataQpCount_, nativeQpCount_)) {
@@ -1681,6 +1787,13 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
         return NIXL_ERR_BACKEND;
     }
 
+    if (exchange_rd_limits &&
+        !sendAll(oob_sock_client, &localRdAtomicLimits_, sizeof(localRdAtomicLimits_))) {
+        NIXL_ERROR << "Failed to send local RD atomic limits";
+        result = DOCA_ERROR_CONNECTION_ABORTED;
+        return NIXL_ERR_BACKEND;
+    }
+
     // Avoid duplicating RDMA connection to the same QP by client/server threads
     NIXL_DEBUG << "connectServerRdmaQp: before lock";
     // std::lock_guard<std::mutex> lock(connectLock);
@@ -1689,6 +1802,7 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
         if (rdma_qp->rqpn_data != remote_qpn_data || rdma_qp->rqpn_write != remote_write_qpns ||
             rdma_qp->rqpn_native != remote_native_qpns || rdma_qp->rqpn_notif != remote_qpn_notif ||
             rdma_qp->remote_lid != remote_lid ||
+            rdma_qp->remote_rd_limits != negotiated_remote_limits ||
             memcmp(rdma_qp->remote_gid.raw, remote_gid.raw, sizeof(remote_gid.raw)) != 0) {
             NIXL_ERROR << "Remote QP route changed during retry";
             return NIXL_ERR_BACKEND;
@@ -1700,17 +1814,24 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
         rdma_qp->rqpn_notif = remote_qpn_notif;
         rdma_qp->remote_gid = remote_gid;
         rdma_qp->remote_lid = remote_lid;
+        rdma_qp->remote_rd_limits = negotiated_remote_limits;
     }
     if (connMap.find(remote_agent) != connMap.end()) {
         NIXL_DEBUG << "QP for " << remote_agent << " already connected";
         goto sync;
     }
 
+    remote_limits_ptr = negotiated_remote_limits.has_value() ? &*negotiated_remote_limits : nullptr;
+
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- data";
     if (!rdma_qp->dataProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_data->get_qp(), remote_qpn_data, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_data->get_qp(),
+                                  remote_qpn_data,
+                                  remote_gid,
+                                  remote_lid,
+                                  remote_limits_ptr);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp data failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;
@@ -1724,7 +1845,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_write[index]->get_qp(),
                                       remote_write_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      remote_limits_ptr);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect striped WRITE QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1739,7 +1861,8 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
                                       rdma_qp->qp_native[index]->get_qp(),
                                       remote_native_qpns[index],
                                       remote_gid,
-                                      remote_lid);
+                                      remote_lid,
+                                      remote_limits_ptr);
             if (result != DOCA_SUCCESS) {
                 NIXL_ERROR << "Failed to connect device GET QP " << index;
                 return NIXL_ERR_BACKEND;
@@ -1751,8 +1874,12 @@ nixlDocaEngine::connectServerRdmaQp(int oob_sock_client, const std::string &remo
     /* Connect local rdma to the remote rdma */
     NIXL_DEBUG << "Connect DOCA RDMA to remote RDMA -- notif";
     if (!rdma_qp->notifProgrammed) {
-        result = connect_verbs_qp(
-            this, rdma_qp->qp_notif->get_qp(), remote_qpn_notif, remote_gid, remote_lid);
+        result = connect_verbs_qp(this,
+                                  rdma_qp->qp_notif->get_qp(),
+                                  remote_qpn_notif,
+                                  remote_gid,
+                                  remote_lid,
+                                  remote_limits_ptr);
         if (result != DOCA_SUCCESS) {
             NIXL_ERROR << "Function connect_verbs_qp notif failed " << doca_error_get_descr(result);
             return NIXL_ERR_BACKEND;

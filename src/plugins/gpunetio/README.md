@@ -45,7 +45,10 @@ posting stream, avoiding cross-stream
 events while potentially reducing overlap between requests. Attached CUDA
 streams are supported for WRITE only with count 1. Peers keep the legacy OOB
 format only with `data_qp_count=1` and `native_qp_count=0`; any other setting uses
-a versioned QPN exchange.
+a versioned QPN exchange (protocol version 3), which also exchanges and clamps per-QP
+RDMA READ/atomic limits (`max_rd_atomic` / `max_dest_rd_atomic`). The unversioned
+1-QP path intentionally omits that 2-byte exchange to preserve wire compatibility
+with legacy peers and therefore requires matching HCA RD-atomic capabilities across peers.
 
 DOCA GPUNetIO backend takes these input parameters:
 - network_devices: network device to be used during the execution (e.g. mlx5_0). Current release supports only 1 network device.

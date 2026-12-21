@@ -26,6 +26,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
@@ -315,6 +316,22 @@ public:
     ~nixlDocaPublicMetadata() {}
 };
 
+struct docaRdAtomicLimits {
+    uint8_t max_rd_atomic = 0; // local initiator depth (max_qp_init_rd_atom)
+    uint8_t max_dest_rd_atomic = 0; // local responder depth (max_qp_rd_atom)
+
+    bool
+    operator==(const docaRdAtomicLimits &other) const {
+        return max_rd_atomic == other.max_rd_atomic &&
+            max_dest_rd_atomic == other.max_dest_rd_atomic;
+    }
+
+    bool
+    operator!=(const docaRdAtomicLimits &other) const {
+        return !(*this == other);
+    }
+};
+
 struct nixlDocaRdmaQp {
     std::unique_ptr<nixl::doca::verbs::qp> qp_data;
     uint32_t qpn_data;
@@ -325,6 +342,7 @@ struct nixlDocaRdmaQp {
     uint32_t rqpn_notif;
     doca_verbs_gid remote_gid{};
     uint32_t remote_lid = 0;
+    std::optional<docaRdAtomicLimits> remote_rd_limits;
     bool dataProgrammed = false;
     bool notifProgrammed = false;
     std::vector<std::unique_ptr<nixl::doca::verbs::qp>> qp_write;
@@ -380,7 +398,8 @@ connect_verbs_qp(nixlDocaEngine *eng,
                  doca_verbs_qp *qp,
                  uint32_t rqpn,
                  const doca_verbs_gid &remote_gid,
-                 uint32_t remote_lid);
+                 uint32_t remote_lid,
+                 const docaRdAtomicLimits *remote_limits);
 void *
 threadProgressFunc(void *arg);
 int
