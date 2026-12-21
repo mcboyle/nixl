@@ -17,6 +17,8 @@
 #ifndef __UCCL_BACKEND_H
 #define __UCCL_BACKEND_H
 
+#include <cstddef>
+#include <functional>
 #include <vector>
 #include <array>
 #include <mutex>
@@ -118,7 +120,27 @@ private:
     uccl_engine_t *engine_;
     std::string local_agent_name_;
     mutable std::string pending_local_agent_; // deferred local connect
-    std::unordered_map<uint64_t, nixlUcclBackendMD *> mem_reg_info_;
+
+    struct MemRegKey {
+        uint64_t addr;
+        size_t len;
+
+        bool
+        operator==(const MemRegKey &other) const {
+            return addr == other.addr && len == other.len;
+        }
+    };
+
+    struct MemRegKeyHash {
+        size_t
+        operator()(const MemRegKey &k) const {
+            const size_t h1 = std::hash<uint64_t>{}(k.addr);
+            const size_t h2 = std::hash<size_t>{}(k.len);
+            return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6U) + (h1 >> 2U));
+        }
+    };
+
+    std::unordered_map<MemRegKey, nixlUcclBackendMD *, MemRegKeyHash> mem_reg_info_;
     mutable std::unordered_map<std::string, uint64_t> connected_agents_; // agent name -> conn_id
     std::thread listener_thread_;
     std::atomic<bool> stop_listener_;

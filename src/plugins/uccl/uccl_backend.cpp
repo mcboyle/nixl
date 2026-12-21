@@ -92,7 +92,7 @@ nixlUcclEngine::~nixlUcclEngine() {
 
     {
         std::lock_guard<std::mutex> lock(mem_mutex_);
-        for (auto &[addr, priv] : mem_reg_info_) {
+        for (auto &[key, priv] : mem_reg_info_) {
             if (priv && priv->mr_id != 0) {
                 uccl_engine_mr_destroy(engine_, priv->mr_id);
             }
@@ -327,8 +327,9 @@ nixlUcclEngine::registerMem(const nixlBlobDesc &mem,
                             nixlBackendMD *&out) {
     std::lock_guard<std::mutex> lock(mem_mutex_);
 
-    if (mem_reg_info_.count(mem.addr)) {
-        auto priv = mem_reg_info_[mem.addr];
+    const MemRegKey reg_key{static_cast<uint64_t>(mem.addr), mem.len};
+    if (auto it = mem_reg_info_.find(reg_key); it != mem_reg_info_.end()) {
+        auto priv = it->second;
         NIXL_DEBUG << "Registering memory: " << std::hex << mem.addr << ", len: " << std::dec
                    << mem.len;
         priv->ref_cnt++;
@@ -365,7 +366,7 @@ nixlUcclEngine::registerMem(const nixlBlobDesc &mem,
     priv->has_ipc = has_ipc;
 
     out = priv;
-    mem_reg_info_[mem.addr] = priv;
+    mem_reg_info_[reg_key] = priv;
     NIXL_DEBUG << "Registering memory: " << std::hex << mem.addr << " Device: " << mem.devId
                << " ref_cnt: " << priv->ref_cnt << " mr_id: " << priv->mr_id;
 
@@ -389,7 +390,7 @@ nixlUcclEngine::deregisterMem(nixlBackendMD *meta) {
     uccl_engine_mr_destroy(engine_, priv->mr_id);
     NIXL_DEBUG << "Deregistered memory: " << std::hex << priv->addr << " mr_id: " << priv->mr_id;
 
-    mem_reg_info_.erase((uint64_t)priv->addr);
+    mem_reg_info_.erase(MemRegKey{reinterpret_cast<uint64_t>(priv->addr), priv->length});
     delete priv;
     return NIXL_SUCCESS;
 }
@@ -540,7 +541,8 @@ nixlUcclEngine::prepXfer(const nixl_xfer_op_t &operation,
         uintptr_t remote_addr = remote[i].addr;
 
         // Validate the local address is registered
-        auto local_mem_iter = mem_reg_info_.find((uint64_t)lmd->addr);
+        auto local_mem_iter =
+            mem_reg_info_.find(MemRegKey{reinterpret_cast<uint64_t>(lmd->addr), lmd->length});
         if (local_mem_iter == mem_reg_info_.end()) {
             NIXL_ERROR << "Local memory not registered for address:" << std::hex << lmd->addr;
             return NIXL_ERR_BACKEND;
@@ -626,7 +628,8 @@ nixlUcclEngine::postXfer(const nixl_xfer_op_t &operation,
         }
 
         // Validate the local address is registered
-        auto local_mem_iter = mem_reg_info_.find((uint64_t)lmd->addr);
+        auto local_mem_iter =
+            mem_reg_info_.find(MemRegKey{reinterpret_cast<uint64_t>(lmd->addr), lmd->length});
         if (local_mem_iter == mem_reg_info_.end()) {
             NIXL_ERROR << "Local memory not registered for base address: " << std::hex << lmd->addr;
             return NIXL_ERR_BACKEND;
